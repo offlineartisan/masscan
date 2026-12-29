@@ -7,42 +7,41 @@
     Dependencies: none
 */
 #include "util-checksum.h"
+#include <stdint.h>
+#include <stdlib.h>
+#include <string.h>
 
 /**
  * Calculates the checksum over a buffer.
- * @param checksum
- *      The value of the pseudo-header checksum that this sum will be
- *      added to. This value must be calculated separately. This
- *      is the original value in 2s-complement. In other words,
- *      for TCP, which will be the integer value of the 
- *      IP addresses, protocol number, and length field added together.
- * @param buf
+ * @param vbuf
  *      The buffer that we are checksumming, such as all the
  *      payload after an IPv4 or IPv6 header.
+ * @param length
+ *      Length of the buffer in bytes.
  */
-static unsigned
+static uint64_t
 _checksum_calculate(const void *vbuf, size_t length)
 {
-    unsigned sum = 0;
+    uint64_t sum = 0;
     size_t i;
     const unsigned char *buf = (const unsigned char *)vbuf;
     int is_remainder;
 
     /* If there is an odd number of bytes, then we handle the 
      * last byte in a custom manner. */
-    is_remainder = (length & 1);
-    length &= (~1);
+    is_remainder = (int)(length & 1);
+    length &= ~(size_t)1;
 
     /* Sum up all the 16-bit words in the packet */
     for (i=0; i<length; i += 2) {
-        sum += buf[i]<<8 | buf[i+1];
+        sum += ((uint64_t)buf[i] << 8) | buf[i+1];
     }
 
     /* If there is an odd number of bytes, then add the last
      * byte to the sum, in big-endian format as if there was
      * an additional trailing byte of zero. */
     if (is_remainder)
-        sum += buf[length]<<8;
+        sum += (uint64_t)buf[length] << 8;
 
     /* Return the raw checksum. Note that this hasn't been
      * truncated to 16-bits yet or had the bits reversed. */
@@ -52,19 +51,20 @@ _checksum_calculate(const void *vbuf, size_t length)
 
 /**
  * After we sum up all the numbers involved, we must "fold" the upper
- * 16-bits back into the lower 16-bits. Since something like 0x1FFFF
- * will fold into 0x10000, we need to call a second fold operation
- * (obtaining 0x0001 in this example). In other words, we need to 
- * keep folding until the result is 16-bits, but that never takes
- * more than two folds. After this, we need to take the 1s-complement,
- * which means reversing the bits so that 0 becomes 1 and 1 becomes 0.
+ * bits back into the lower 16-bits until the result fits in 16 bits.
+ * For any 64-bit input, folding once at 32 bits (<= 0x1FFFFFFFE) and
+ * three times at 16 bits (<= 0x2FFFE -> <= 0x10000 -> <= 0xFFFF)
+ * always reaches the exact 16-bit ones'-complement sum. After this,
+ * we take the 1s-complement, flipping all 16 bits.
  */
 static unsigned
-_checksum_finish(unsigned sum)
+_checksum_finish(uint64_t sum)
 {
-    sum = (sum >> 16) + (sum & 0xFFFF);
-    sum = (sum >> 16) + (sum & 0xFFFF);
-    return (~sum) & 0xFFFF;
+    sum = (sum >> 32) + (sum & 0xFFFFFFFFULL);
+    sum = (sum >> 16) + (sum & 0xFFFFULL);
+    sum = (sum >> 16) + (sum & 0xFFFFULL);
+    sum = (sum >> 16) + (sum & 0xFFFFULL);
+    return (unsigned)((~sum) & 0xFFFFULL);
 }
 
 
@@ -74,82 +74,96 @@ _checksum_finish(unsigned sum)
 unsigned 
 checksum_ipv4(unsigned ip_src, unsigned ip_dst, unsigned ip_proto, size_t payload_length, const void *payload)
 {
-    unsigned sum;
+    uint64_t sum = 0;
+    size_t chk_offset;
+    int has_pseudo = 0;
     const unsigned char *buf = (const unsigned char *)payload;
 
-    /* Calculate the sum of the pseudo-header. Note that all these fields
-     * are assumed to be in host byte-order, not big-endian */
-    sum = (ip_src>>16) & 0xFFFF;
-    sum += (ip_src>> 0) & 0xFFFF;
-    sum += (ip_dst>>16) & 0xFFFF;
-    sum += (ip_dst>> 0) & 0xFFFF;
-    sum += ip_proto;
-    sum += (unsigned)payload_length;
-    sum += _checksum_calculate(buf, payload_length);
-
-    /* Remove the existing checksum field from the calculation. */
     switch (ip_proto) {
     case 0: /* IP header -- has no pseudo header */
-        sum = _checksum_calculate(buf, payload_length);
-        sum -= buf[10]<<8 | buf[11]; /* pretend the existing checksum field is zero */
+        chk_offset = 10;
         break;
-    case 1:
-        sum -= buf[2]<<8 | buf[3];
+    case 1: /* ICMPv4 (RFC 792) -- has no pseudo header */
+        chk_offset = 2;
         break;
     case 2: /* IGMP - group message - has no pseudo header */
-        sum = _checksum_calculate(payload, payload_length);
-        sum -= buf[2]<<8 | buf[3];
+        chk_offset = 2;
         break;
-    case 6:
-        sum -= buf[16]<<8 | buf[17];
+    case 6: /* TCP */
+        chk_offset = 16;
+        has_pseudo = 1;
         break;
-    case 17:
-        sum -= buf[6]<<8 | buf[7];
+    case 17: /* UDP */
+        chk_offset = 6;
+        has_pseudo = 1;
         break;
     default:
         return 0xFFFFFFFF;
     }
 
-    sum = _checksum_finish(sum);
-    return sum;
+    if (payload_length < chk_offset + 2)
+        return 0xFFFFFFFF;
+
+    /* Calculate the sum of the pseudo-header when required. Note that all
+     * these fields are assumed to be in host byte-order, not big-endian. */
+    if (has_pseudo) {
+        sum = (ip_src>>16) & 0xFFFF;
+        sum += (ip_src>> 0) & 0xFFFF;
+        sum += (ip_dst>>16) & 0xFFFF;
+        sum += (ip_dst>> 0) & 0xFFFF;
+        sum += ip_proto;
+        sum += (uint64_t)payload_length;
+    }
+
+    sum += _checksum_calculate(buf, payload_length);
+
+    /* Remove the existing checksum field from the calculation. */
+    sum -= ((uint64_t)buf[chk_offset] << 8) | buf[chk_offset + 1];
+
+    return _checksum_finish(sum);
 }
 
 unsigned 
 checksum_ipv6(const unsigned char *ip_src, const unsigned char *ip_dst, unsigned ip_proto, size_t payload_length, const void *payload)
 {
     const unsigned char *buf = (const unsigned char *)payload;
-    unsigned sum;
+    size_t chk_offset;
+    uint64_t sum;
+
+    switch (ip_proto) {
+    case 0:
+        return 0;
+    case 1:
+    case 58:
+        chk_offset = 2;
+        break;
+    case 6:
+        chk_offset = 16;
+        break;
+    case 17:
+        chk_offset = 6;
+        break;
+    default:
+        return 0xFFFFFFFF;
+    }
+
+    if (payload_length < chk_offset + 2)
+        return 0xFFFFFFFF;
 
     /* Calculate the pseudo-header */
     sum = _checksum_calculate(ip_src, 16);
     sum += _checksum_calculate(ip_dst, 16);
-    sum += (unsigned)payload_length;
+    sum += (uint64_t)payload_length;
     sum += ip_proto;
 
     /* Calculate the remainder of the checksum */
     sum += _checksum_calculate(payload, payload_length);
 
     /* Remove the existing checksum field. */
-    switch (ip_proto) {
-    case 0:
-        return 0;
-    case 1:
-    case 58:
-        sum -= buf[2]<<8 | buf[3];
-        break;
-    case 6:
-        sum -= buf[16]<<8 | buf[17];
-        break;
-    case 17:
-        sum -= buf[6]<<8 | buf[7];
-        break;
-    default:
-        return 0xFFFFFFFF;
-    }
+    sum -= ((uint64_t)buf[chk_offset] << 8) | buf[chk_offset + 1];
 
     /* fold and invert */
-    sum = _checksum_finish(sum);
-    return sum;
+    return _checksum_finish(sum);
 }
 
 /*
@@ -182,6 +196,15 @@ static struct {
         "\xab\x09\x24\x58\x7c\x6a\xab\x91\xaf\x24\xc0\x5c\xc6\xaf\x56\x45"
         "\xed\xa3\xde\x06\xa2\xd1\x79\x0a\x21\xfe\x9c\x2e\x6e\x81\x19",
         0x0a141ec9, 0xa2fec14a, 83, 6 /* TCP */
+    }, {
+        0xb861,
+        "\x45\x00\x00\x73\x00\x00\x40\x00\x40\x11\xb8\x61"
+        "\xc0\xa8\x00\x01\xc0\xa8\x00\xc7",
+        0xc0a80001, 0xc0a800c7, 20, 0 /* IPv4 header */
+    }, {
+        0xf7ff,
+        "\x08\x00\xf7\xff\x00\x00\x00\x00",
+        0x0a141e01, 0x0a141e02, 8, 1 /* ICMPv4 Echo Request (no pseudo-header, RFC 792) */
     }, {0}
 };
 
@@ -253,6 +276,91 @@ int checksum_selftest(void)
             ipv4packets[i].buf);
         if (sum != ipv4packets[i].checksum)
             return 1; /* fail */
+    }
+
+    /* All-zero IPv4 header yields 0xFFFF (ones' complement of +0) */
+    {
+        unsigned char zeros[20];
+        memset(zeros, 0, sizeof(zeros));
+        if (checksum_ipv4(0, 0, 0, sizeof(zeros), zeros) != 0xFFFF)
+            return 1;
+        zeros[10] = 0xFF;
+        zeros[11] = 0xFF;
+        if (checksum_ipv4(0, 0, 0, sizeof(zeros), zeros) != 0xFFFF)
+            return 1;
+    }
+
+    /* Large buffers (> 128 KiB) must not overflow 32-bit accumulation */
+    {
+        size_t big_len = 131080;
+        unsigned char *big = (unsigned char *)malloc(big_len);
+        unsigned char ff6[16];
+        if (big == NULL)
+            return 1;
+
+        memset(big, 0xFF, big_len);
+        big[2] = 0;
+        big[3] = 0;
+        if (checksum_ipv4(0x0a141e01, 0xe0000001, 2, big_len, big) != 0x0000) {
+            free(big);
+            return 1;
+        }
+
+        /* Exact sum = 0x10000FFFF: catches both 32-bit overflow and 2-fold truncation */
+        big[0] = 0x80;
+        big[1] = 0x00;
+        big[4] = 0x80;
+        big[5] = 0x00;
+        if (checksum_ipv4(0x0a141e01, 0xe0000001, 2, big_len, big) != 0xFFFE) {
+            free(big);
+            return 1;
+        }
+
+        memset(ff6, 0xFF, sizeof(ff6));
+        memset(big, 0xFF, 131072);
+        big[16] = 0;
+        big[17] = 0;
+        if (checksum_ipv6(ff6, ff6, 6, 131072, big) != 0xFFF7) {
+            free(big);
+            return 1;
+        }
+        free(big);
+    }
+
+    /* Truncated payloads shorter than the checksum field must fail cleanly */
+    {
+        unsigned char tiny[17];
+        unsigned char src6[16];
+        unsigned char dst6[16];
+        memset(tiny, 0x11, sizeof(tiny));
+        memset(src6, 0x20, sizeof(src6));
+        memset(dst6, 0x26, sizeof(dst6));
+
+        if (checksum_ipv4(0, 0, 0, 11, tiny) != 0xFFFFFFFF)
+            return 1;
+        if (checksum_ipv4(0, 0, 1, 3, tiny) != 0xFFFFFFFF)
+            return 1;
+        if (checksum_ipv4(0, 0, 2, 3, tiny) != 0xFFFFFFFF)
+            return 1;
+        if (checksum_ipv4(0, 0, 6, 17, tiny) != 0xFFFFFFFF)
+            return 1;
+        if (checksum_ipv4(0, 0, 17, 7, tiny) != 0xFFFFFFFF)
+            return 1;
+        if (checksum_ipv4(0, 0, 99, sizeof(tiny), tiny) != 0xFFFFFFFF)
+            return 1;
+
+        if (checksum_ipv6(src6, dst6, 0, 0, tiny) != 0)
+            return 1;
+        if (checksum_ipv6(src6, dst6, 1, 3, tiny) != 0xFFFFFFFF)
+            return 1;
+        if (checksum_ipv6(src6, dst6, 58, 3, tiny) != 0xFFFFFFFF)
+            return 1;
+        if (checksum_ipv6(src6, dst6, 6, 17, tiny) != 0xFFFFFFFF)
+            return 1;
+        if (checksum_ipv6(src6, dst6, 17, 7, tiny) != 0xFFFFFFFF)
+            return 1;
+        if (checksum_ipv6(src6, dst6, 99, sizeof(tiny), tiny) != 0xFFFFFFFF)
+            return 1;
     }
 
     return 0; /* success */

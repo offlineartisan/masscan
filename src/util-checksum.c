@@ -11,65 +11,189 @@
 #include <stdlib.h>
 #include <string.h>
 
+#if defined(_MSC_VER) && !defined(inline)
+#define inline __inline
+#endif
+
+#if defined(__BYTE_ORDER__) && defined(__ORDER_LITTLE_ENDIAN__) && \
+    defined(__ORDER_BIG_ENDIAN__)
+#if __BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__
+#define MASSCAN_CHECKSUM_LE 1
+#else
+#define MASSCAN_CHECKSUM_LE 0
+#endif
+#elif defined(_WIN32) || defined(__x86_64__) || defined(_M_X64) || \
+      defined(__i386__) || defined(_M_IX86) || defined(_M_ARM64)
+#define MASSCAN_CHECKSUM_LE 1
+#else
+#define MASSCAN_CHECKSUM_LE 0
+#endif
+
+static inline uint16_t
+_checksum_load16(const unsigned char *p)
+{
+    uint16_t v;
+    memcpy(&v, p, sizeof(v));
+    return v;
+}
+
+static inline uint32_t
+_checksum_load32(const unsigned char *p)
+{
+    uint32_t v;
+    memcpy(&v, p, sizeof(v));
+    return v;
+}
+
+static inline uint64_t
+_checksum_load64(const unsigned char *p)
+{
+    uint64_t v;
+    memcpy(&v, p, sizeof(v));
+    return v;
+}
+
+/*
+ * 64-bit ones'-complement addition (carry wrap mod 2^64 - 1).
+ * Because 65535 divides 2^64 - 1, wrapping carry at bit 64 is exact
+ * modulo 65535, never overflows uint64_t, and preserves sum == 0
+ * iff every added word is zero.
+ */
+static inline uint64_t
+_checksum_adc64(uint64_t sum, uint64_t word)
+{
+    sum += word;
+    return sum + (sum < word);
+}
+
+#if MASSCAN_CHECKSUM_LE
+static inline uint32_t
+_checksum_bswap32(uint32_t x)
+{
+    return ((x & 0x000000FFU) << 24) |
+           ((x & 0x0000FF00U) <<  8) |
+           ((x & 0x00FF0000U) >>  8) |
+           ((x & 0xFF000000U) >> 24);
+}
+
+static inline uint64_t
+_checksum_bswap64(uint64_t x)
+{
+    return ((x & 0x00000000000000FFULL) << 56) |
+           ((x & 0x000000000000FF00ULL) << 40) |
+           ((x & 0x0000000000FF0000ULL) << 24) |
+           ((x & 0x00000000FF000000ULL) <<  8) |
+           ((x & 0x000000FF00000000ULL) >>  8) |
+           ((x & 0x0000FF0000000000ULL) >> 24) |
+           ((x & 0x00FF000000000000ULL) >> 40) |
+           ((x & 0xFF00000000000000ULL) >> 56);
+}
+#endif
+
 /**
- * Calculates the checksum over a buffer.
- * @param vbuf
- *      The buffer that we are checksumming, such as all the
- *      payload after an IPv4 or IPv6 header.
+ * Sums full 32-byte blocks using four independent 64-bit carry-chain
+ * accumulators. Caller guarantees length >= 32 and length % 32 == 0.
+ */
+static uint64_t
+_checksum_sum_blocks(const unsigned char *buf, size_t length)
+{
+    uint64_t s0 = 0;
+    uint64_t s1 = 0;
+    uint64_t s2 = 0;
+    uint64_t s3 = 0;
+
+    do {
+        s0 = _checksum_adc64(s0, _checksum_load64(buf));
+        s1 = _checksum_adc64(s1, _checksum_load64(buf + 8));
+        s2 = _checksum_adc64(s2, _checksum_load64(buf + 16));
+        s3 = _checksum_adc64(s3, _checksum_load64(buf + 24));
+        buf += 32;
+        length -= 32;
+    } while (length >= 32);
+
+    return _checksum_adc64(_checksum_adc64(s0, s1),
+                           _checksum_adc64(s2, s3));
+}
+
+/**
+ * Calculates the 64-bit ones'-complement word sum over a buffer in host
+ * byte order (RFC 1071 byte-order independence lets little-endian hosts
+ * accumulate directly and byte-swap once at the final 16-bit fold).
+ *
+ * @param buf
+ *      Byte buffer starting on a 16-bit packet word boundary.
  * @param length
  *      Length of the buffer in bytes.
  */
-static uint64_t
-_checksum_calculate(const void *vbuf, size_t length)
+static inline uint64_t
+_checksum_calculate(const unsigned char *buf, size_t length)
 {
     uint64_t sum = 0;
-    size_t i;
-    const unsigned char *buf = (const unsigned char *)vbuf;
-    int is_remainder;
 
-    /* If there is an odd number of bytes, then we handle the 
-     * last byte in a custom manner. */
-    is_remainder = (int)(length & 1);
-    length &= ~(size_t)1;
-
-    /* Sum up all the 16-bit words in the packet */
-    for (i=0; i<length; i += 2) {
-        sum += ((uint64_t)buf[i] << 8) | buf[i+1];
+    if (length >= 32) {
+        size_t blocks = length & ~(size_t)31;
+        sum = _checksum_sum_blocks(buf, blocks);
+        buf += blocks;
+        length -= blocks;
     }
 
-    /* If there is an odd number of bytes, then add the last
-     * byte to the sum, in big-endian format as if there was
-     * an additional trailing byte of zero. */
-    if (is_remainder)
-        sum += (uint64_t)buf[length] << 8;
+    if (length >= 16) {
+        sum = _checksum_adc64(sum, _checksum_load64(buf));
+        sum = _checksum_adc64(sum, _checksum_load64(buf + 8));
+        buf += 16;
+        length -= 16;
+    }
 
-    /* Return the raw checksum. Note that this hasn't been
-     * truncated to 16-bits yet or had the bits reversed. */
+    if (length >= 8) {
+        sum = _checksum_adc64(sum, _checksum_load64(buf));
+        buf += 8;
+        length -= 8;
+    }
+
+    if (length >= 4) {
+        sum = _checksum_adc64(sum, _checksum_load32(buf));
+        buf += 4;
+        length -= 4;
+    }
+
+    if (length >= 2) {
+        sum = _checksum_adc64(sum, _checksum_load16(buf));
+        buf += 2;
+        length -= 2;
+    }
+
+    /* Trailing odd byte is padded with a zero low byte in network order. */
+    if (length) {
+#if MASSCAN_CHECKSUM_LE
+        sum = _checksum_adc64(sum, (uint64_t)buf[0]);
+#else
+        sum = _checksum_adc64(sum, (uint64_t)buf[0] << 8);
+#endif
+    }
+
     return sum;
 }
 
-
 /**
- * After we sum up all the numbers involved, we must "fold" the upper
- * bits back into the lower 16-bits until the result fits in 16 bits.
- * For any 64-bit input, folding once at 32 bits (<= 0x1FFFFFFFE) and
- * three times at 16 bits (<= 0x2FFFE -> <= 0x10000 -> <= 0xFFFF)
- * always reaches the exact 16-bit ones'-complement sum. After this,
- * we take the 1s-complement, flipping all 16 bits.
+ * Folds a 64-bit host-order ones'-complement sum down to 16 bits,
+ * converts from little-endian to network word value when needed,
+ * and returns the 16-bit ones' complement.
  */
-static unsigned
+static inline unsigned
 _checksum_finish(uint64_t sum)
 {
     sum = (sum >> 32) + (sum & 0xFFFFFFFFULL);
     sum = (sum >> 16) + (sum & 0xFFFFULL);
     sum = (sum >> 16) + (sum & 0xFFFFULL);
+#if MASSCAN_CHECKSUM_LE
+    /* After 32-bit + two 16-bit folds, sum <= 0x10000; if sum == 0x10000,
+     * ((sum & 0xFF) << 8) | (sum >> 8) == 0x0100 == bswap16(0x0001). */
+    sum = ((sum & 0xFFULL) << 8) | (sum >> 8);
+#else
     sum = (sum >> 16) + (sum & 0xFFFFULL);
+#endif
     return (unsigned)((~sum) & 0xFFFFULL);
 }
-
-
-
-
 
 unsigned 
 checksum_ipv4(unsigned ip_src, unsigned ip_dst, unsigned ip_proto, size_t payload_length, const void *payload)
@@ -104,21 +228,40 @@ checksum_ipv4(unsigned ip_src, unsigned ip_dst, unsigned ip_proto, size_t payloa
     if (payload_length < chk_offset + 2)
         return 0xFFFFFFFF;
 
-    /* Calculate the sum of the pseudo-header when required. Note that all
-     * these fields are assumed to be in host byte-order, not big-endian. */
-    if (has_pseudo) {
-        sum = (ip_src>>16) & 0xFFFF;
-        sum += (ip_src>> 0) & 0xFFFF;
-        sum += (ip_dst>>16) & 0xFFFF;
-        sum += (ip_dst>> 0) & 0xFFFF;
-        sum += ip_proto;
-        sum += (uint64_t)payload_length;
+    /* Sum the payload prefix before the checksum field, skipping the 2-byte
+     * checksum word directly so no subtraction is required. */
+    if (chk_offset == 16) {
+        sum = _checksum_adc64(_checksum_load64(buf), _checksum_load64(buf + 8));
+    } else if (chk_offset == 10) {
+        sum = _checksum_adc64(_checksum_load64(buf), _checksum_load16(buf + 8));
+    } else if (chk_offset == 6) {
+        sum = (uint64_t)_checksum_load32(buf) + (uint64_t)_checksum_load16(buf + 4);
+    } else {
+        sum = (uint64_t)_checksum_load16(buf);
     }
 
-    sum += _checksum_calculate(buf, payload_length);
+    /* Sum the pseudo-header when required. These fields are in host byte
+     * order; on little-endian hosts, byte-swapping each 16/32/64-bit word
+     * aligns them with the little-endian payload accumulator for one fold. */
+    if (has_pseudo) {
+#if MASSCAN_CHECKSUM_LE
+        sum = _checksum_adc64(sum, (uint64_t)_checksum_bswap32((uint32_t)ip_src) +
+                                   (uint64_t)_checksum_bswap32((uint32_t)ip_dst));
+        sum = _checksum_adc64(sum, ((uint64_t)ip_proto << 8));
+        sum = _checksum_adc64(sum, _checksum_bswap64((uint64_t)payload_length));
+#else
+        sum = _checksum_adc64(sum, (uint64_t)(uint32_t)ip_src +
+                                   (uint64_t)(uint32_t)ip_dst);
+        sum = _checksum_adc64(sum, (uint64_t)ip_proto);
+        sum = _checksum_adc64(sum, (uint64_t)payload_length);
+#endif
+    }
 
-    /* Remove the existing checksum field from the calculation. */
-    sum -= ((uint64_t)buf[chk_offset] << 8) | buf[chk_offset + 1];
+    if (payload_length > chk_offset + 2) {
+        sum = _checksum_adc64(sum,
+            _checksum_calculate(buf + chk_offset + 2,
+                                payload_length - (chk_offset + 2)));
+    }
 
     return _checksum_finish(sum);
 }
@@ -150,17 +293,37 @@ checksum_ipv6(const unsigned char *ip_src, const unsigned char *ip_dst, unsigned
     if (payload_length < chk_offset + 2)
         return 0xFFFFFFFF;
 
-    /* Calculate the pseudo-header */
-    sum = _checksum_calculate(ip_src, 16);
-    sum += _checksum_calculate(ip_dst, 16);
-    sum += (uint64_t)payload_length;
-    sum += ip_proto;
+    /* Sum the 16-byte network-order IPv6 addresses directly. */
+    sum = _checksum_adc64(
+              _checksum_adc64(_checksum_load64(ip_src), _checksum_load64(ip_src + 8)),
+              _checksum_adc64(_checksum_load64(ip_dst), _checksum_load64(ip_dst + 8)));
 
-    /* Calculate the remainder of the checksum */
-    sum += _checksum_calculate(payload, payload_length);
+    /* Add host-order length and protocol in the accumulator's byte order. */
+#if MASSCAN_CHECKSUM_LE
+    sum = _checksum_adc64(sum, ((uint64_t)ip_proto << 8));
+    sum = _checksum_adc64(sum, _checksum_bswap64((uint64_t)payload_length));
+#else
+    sum = _checksum_adc64(sum, (uint64_t)ip_proto);
+    sum = _checksum_adc64(sum, (uint64_t)payload_length);
+#endif
 
-    /* Remove the existing checksum field. */
-    sum -= ((uint64_t)buf[chk_offset] << 8) | buf[chk_offset + 1];
+    /* Sum the payload prefix before the checksum field, skipping the 2-byte
+     * checksum word directly. */
+    if (chk_offset == 16) {
+        sum = _checksum_adc64(sum,
+                  _checksum_adc64(_checksum_load64(buf), _checksum_load64(buf + 8)));
+    } else if (chk_offset == 6) {
+        sum = _checksum_adc64(sum,
+                  (uint64_t)_checksum_load32(buf) + (uint64_t)_checksum_load16(buf + 4));
+    } else {
+        sum = _checksum_adc64(sum, (uint64_t)_checksum_load16(buf));
+    }
+
+    if (payload_length > chk_offset + 2) {
+        sum = _checksum_adc64(sum,
+            _checksum_calculate(buf + chk_offset + 2,
+                                payload_length - (chk_offset + 2)));
+    }
 
     /* fold and invert */
     return _checksum_finish(sum);
@@ -361,6 +524,77 @@ int checksum_selftest(void)
             return 1;
         if (checksum_ipv6(src6, dst6, 99, sizeof(tiny), tiny) != 0xFFFFFFFF)
             return 1;
+    }
+
+    /* Exercise every block/tail boundary (0..66B tail), unaligned offsets
+     * (0..15), and carry-wrap against a scalar big-endian RFC 1071 reference */
+    {
+        static const unsigned v4_protos[5] = {0, 1, 2, 6, 17};
+        static const size_t v4_offs[5] = {10, 2, 2, 16, 6};
+        static const unsigned v6_protos[4] = {1, 6, 17, 58};
+        static const size_t v6_offs[4] = {2, 16, 6, 2};
+        unsigned char raw[128];
+        unsigned char addrs[48];
+        size_t p, tail, k;
+
+        for (k = 0; k < sizeof(raw); k++)
+            raw[k] = (unsigned char)(((k * 37) + 11) ^ (k >> 1));
+        for (k = 0; k < sizeof(addrs); k++)
+            addrs[k] = (unsigned char)(((k * 53) + 29) ^ (k << 1));
+
+        for (p = 0; p < 5; p++) {
+            unsigned proto = v4_protos[p];
+            size_t chk = v4_offs[p];
+            for (tail = 0; tail <= 66; tail++) {
+                size_t len = chk + 2 + tail;
+                const unsigned char *buf = raw + (tail & 15);
+                uint64_t ref = 0;
+                if (proto == 6 || proto == 17) {
+                    ref += (0x12345678U >> 16) + (0x12345678U & 0xFFFFU);
+                    ref += (0x9ABCDEF0U >> 16) + (0x9ABCDEF0U & 0xFFFFU);
+                    ref += proto + (uint64_t)len;
+                }
+                for (k = 0; k + 1 < len; k += 2) {
+                    if (k != chk)
+                        ref += ((uint64_t)buf[k] << 8) | buf[k + 1];
+                }
+                if (len & 1)
+                    ref += (uint64_t)buf[len - 1] << 8;
+                while (ref >> 16)
+                    ref = (ref >> 16) + (ref & 0xFFFFULL);
+                if (checksum_ipv4(0x12345678U, 0x9ABCDEF0U, proto, len, buf) !=
+                    (unsigned)((~ref) & 0xFFFFULL))
+                    return 1;
+            }
+        }
+
+        for (p = 0; p < 4; p++) {
+            unsigned proto = v6_protos[p];
+            size_t chk = v6_offs[p];
+            for (tail = 0; tail <= 66; tail++) {
+                size_t len = chk + 2 + tail;
+                size_t align = tail & 15;
+                const unsigned char *buf = raw + align;
+                const unsigned char *s6 = addrs + align;
+                const unsigned char *d6 = addrs + align + 16;
+                uint64_t ref = (uint64_t)len + proto;
+                for (k = 0; k < 16; k += 2) {
+                    ref += ((uint64_t)s6[k] << 8) | s6[k + 1];
+                    ref += ((uint64_t)d6[k] << 8) | d6[k + 1];
+                }
+                for (k = 0; k + 1 < len; k += 2) {
+                    if (k != chk)
+                        ref += ((uint64_t)buf[k] << 8) | buf[k + 1];
+                }
+                if (len & 1)
+                    ref += (uint64_t)buf[len - 1] << 8;
+                while (ref >> 16)
+                    ref = (ref >> 16) + (ref & 0xFFFFULL);
+                if (checksum_ipv6(s6, d6, proto, len, buf) !=
+                    (unsigned)((~ref) & 0xFFFFULL))
+                    return 1;
+            }
+        }
     }
 
     return 0; /* success */
